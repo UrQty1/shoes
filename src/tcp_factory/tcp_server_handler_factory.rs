@@ -42,6 +42,7 @@ use super::tcp_client_handler_factory::{
 
 #[derive(Default)]
 pub(crate) struct HandlerServices {
+    masque: std::collections::HashMap<Vec<String>, crate::masque_server::MasqueH2Server>,
     xhttp: std::collections::HashMap<Vec<String>, crate::xhttp::XhttpServer>,
     vless: std::collections::HashMap<Vec<String>, Arc<crate::vless::encryption::ServerEncryption>>,
 }
@@ -130,6 +131,10 @@ fn create_handler(
     bind_ip: Option<IpAddr>,
     scope: &mut ServiceScope<'_>,
 ) -> std::io::Result<Box<dyn TcpServerHandler>> {
+    let client_proxy_selector = &Arc::new(
+        client_proxy_selector
+            .with_inbound_type(crate::control::rules::inbound_type(&server_proxy_config)),
+    );
     Ok(match server_proxy_config {
         ResolvedServerProxyConfig::SudokuMask(config) => {
             let prepared = config.prepare()?;
@@ -143,6 +148,19 @@ fn create_handler(
                     &mut scope.child("sudoku_mask".into()),
                 )?,
             })
+        }
+        ResolvedServerProxyConfig::Masque(config) => {
+            let service = match scope.services.masque.entry(scope.path.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(crate::masque_server::MasqueH2Server::new(
+                        *config,
+                        client_proxy_selector.clone(),
+                        resolver.clone(),
+                    )?)
+                }
+            };
+            Box::new(service.clone())
         }
         ResolvedServerProxyConfig::Xhttp(config) => {
             let service = match scope.services.xhttp.entry(scope.path.clone()) {
@@ -552,6 +570,9 @@ fn create_tls_server_target(
 
     let effective_selector =
         create_override_selector(override_rules, client_proxy_selector, resolver)?;
+    let effective_selector = Arc::new(
+        effective_selector.with_inbound_type(crate::control::rules::inbound_type(&protocol)),
+    );
 
     let inner_protocol = create_inner_protocol(
         protocol,
@@ -659,6 +680,9 @@ fn create_reality_server_target(
 
     let effective_selector =
         create_override_selector(override_rules, client_proxy_selector, resolver)?;
+    let effective_selector = Arc::new(
+        effective_selector.with_inbound_type(crate::control::rules::inbound_type(&protocol)),
+    );
 
     let inner_protocol = create_inner_protocol(
         protocol,
@@ -872,6 +896,62 @@ mod tests {
         );
         assert!(!config.udp_enabled);
         assert!(!config.padding_enabled);
+    }
+
+    #[test]
+    fn naive_tls_and_reality_targets_label_inherited_selectors() {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let naive = || json!({"type":"naive", "users":[{"username":"user", "password":"pass"}]});
+        let selector = Arc::new(ClientProxySelector::new(vec![]));
+        let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
+        let mut services = HandlerServices::default();
+        let mut scope = ServiceScope {
+            services: &mut services,
+            path: Vec::new(),
+        };
+
+        let tls = create_tls_server_target(
+            crate::config::test_support::from_json(json!({
+                "cert": certificate.cert.pem(),
+                "key": certificate.signing_key.serialize_pem(),
+                "protocol": naive(),
+            }))
+            .unwrap(),
+            &selector,
+            &resolver,
+            None,
+            &mut scope,
+        )
+        .unwrap();
+        let TlsServerTarget::Tls {
+            effective_selector, ..
+        } = tls
+        else {
+            panic!("expected TLS target")
+        };
+        assert_eq!(effective_selector.inbound_type(), Some("NaiveProxy"));
+
+        let reality = create_reality_server_target(
+            crate::config::test_support::from_json(json!({
+                "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "short_ids": ["0123456789abcdef"],
+                "dest": "localhost:443",
+                "protocol": naive(),
+            }))
+            .unwrap(),
+            &selector,
+            &resolver,
+            None,
+            &mut scope,
+        )
+        .unwrap();
+        let TlsServerTarget::Reality(reality) = reality else {
+            panic!("expected REALITY target")
+        };
+        assert_eq!(
+            reality.effective_selector.inbound_type(),
+            Some("NaiveProxy")
+        );
     }
 
     #[test]

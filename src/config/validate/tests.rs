@@ -710,16 +710,19 @@ fn shadowsocks_identity_keys_validate_programmatic_clients_and_reject_servers() 
                 identity_keys: vec![vec![0x11; identity_len].into_boxed_slice()],
                 cipher,
             };
-            let mut client = ClientProxyConfig::Shadowsocks {
-                config: config.clone(),
-                udp_enabled: true,
-            };
-            assert_eq!(
-                validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),
-                user_len == required
-                    && identity_len == required
-                    && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
-            );
+            for h2mux in [None, Some(Default::default())] {
+                let mut client = ClientProxyConfig::Shadowsocks {
+                    config: config.clone(),
+                    udp_enabled: true,
+                    h2mux,
+                };
+                assert_eq!(
+                    validate_client_proxy_config(&mut client, &HashMap::new(), None).is_ok(),
+                    user_len == required
+                        && identity_len == required
+                        && matches!(cipher.name(), "aes-128-gcm" | "aes-256-gcm")
+                );
+            }
             assert!(
                 validate_server_auth(&ServerProxyConfig::Shadowsocks {
                     config,
@@ -1870,6 +1873,7 @@ async fn test_dns_system_with_client_chain_rejected() {
             connect_timeout_secs: 5,
             attempts: 1,
             native_cache_secs: None,
+            cache_min_ttl_secs: None,
         }),
     })];
 
@@ -1993,6 +1997,7 @@ async fn test_dns_udp_with_proxy_chain_rejected() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2036,6 +2041,7 @@ async fn test_dns_udp_with_direct_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2081,6 +2087,7 @@ async fn test_dns_h3_with_proxy_chain_rejected() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2124,6 +2131,7 @@ async fn test_dns_h3_with_direct_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2160,6 +2168,7 @@ async fn test_dns_tcp_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2197,6 +2206,7 @@ async fn test_dns_tls_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2234,6 +2244,7 @@ async fn test_dns_https_with_client_chain_allowed() {
                 connect_timeout_secs: 5,
                 attempts: 1,
                 native_cache_secs: None,
+                cache_min_ttl_secs: None,
             }),
         }),
     ];
@@ -2391,6 +2402,7 @@ async fn test_dns_group_composition_with_bootstrap() {
                     connect_timeout_secs: 5,
                     attempts: 1,
                     native_cache_secs: None,
+                    cache_min_ttl_secs: None,
                 },
             ]),
         }),
@@ -2655,6 +2667,61 @@ async fn test_server_dns_unknown_group_ref() {
 }
 
 #[test]
+fn test_dns_cache_min_ttl_validation() {
+    let validate = |url: &str, options: &str| {
+        let yaml = format!(
+            "- dns_group: source\n  dns_servers: [{{url: '{url}'{options}}}]\n- dns_group: composed\n  dns_servers: source\n"
+        );
+        serde_yaml::from_str(&yaml)
+            .map_err(std::io::Error::other)
+            .and_then(create_server_configs)
+    };
+    for (options, expected) in [
+        ("", 0),
+        (", cache_min_ttl_secs: 0", 0),
+        (", cache_min_ttl_secs: 3600", 3600),
+    ] {
+        let config = validate("udp://192.0.2.1", options)
+            .unwrap_or_else(|error| panic!("rejected {options}: {error}"));
+        assert_eq!(config.dns_groups.len(), 2);
+        for group in config.dns_groups.iter() {
+            assert_eq!(group.specs[0].cache_min_ttl_secs, expected);
+        }
+    }
+    for options in [
+        ", cache_min_ttl_secs: 3601",
+        ", cache_min_ttl_secs: 4294967295",
+    ] {
+        let error = validate("udp://192.0.2.1", options).err().unwrap();
+        assert!(
+            error.to_string().contains("must not exceed 3600"),
+            "{options}: {error}"
+        );
+    }
+    for options in [
+        ", cache_min_ttl_secs: null",
+        ", cache_min_ttl_secs: -1",
+        ", cache_min_ttl_secs: 1.5",
+        ", cache_min_ttl_sec: 60",
+        ", cache: {min_ttl_secs: 60}",
+    ] {
+        assert!(
+            validate("udp://192.0.2.1", options).is_err(),
+            "accepted {options}"
+        );
+    }
+    for options in [", cache_min_ttl_secs: 0", ", cache_min_ttl_secs: 60"] {
+        let error = validate("system", options).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("cache_min_ttl_secs is not supported for system"),
+            "{options}: {error}"
+        );
+    }
+}
+
+#[test]
 fn tun_unknown_dns_group_error_names_tun_config() {
     use serde_json::json;
 
@@ -2735,4 +2802,142 @@ fn invalid_reality_key_fails_during_client_compilation() {
             .unwrap_err()
             .to_string()
     );
+}
+
+#[test]
+fn masque_credentials_are_redacted() {
+    use crate::config::MasqueClientConfig;
+    use serde_json::json;
+    let mut input = json!({"private_key":"secret-value","peer_public_key":"peer"});
+    let parsed: MasqueClientConfig = serde_json::from_value(input.clone()).unwrap();
+    let debug = format!("{parsed:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("secret-value"));
+    input["private_key"] = json!(937192);
+    let error = serde_json::from_value::<MasqueClientConfig>(input)
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("expected a credential string"));
+    assert!(!error.contains("937192"));
+}
+
+#[cfg(unix)]
+mod masque {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn client(network: &str) -> Value {
+        use aws_lc_rs::{
+            encoding::{AsDer, EcPrivateKeyRfc5915Der},
+            signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair},
+        };
+        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).unwrap();
+        let der: EcPrivateKeyRfc5915Der<'_> = pair.private_key().as_der().unwrap();
+        json!({"address":"192.0.2.1:443","protocol":{
+            "type":"masque","network":network,"addresses":["10.0.0.1"],
+            "private_key":base64::engine::general_purpose::STANDARD.encode(der.as_ref()),
+            "peer_public_key":rcgen::KeyPair::generate().unwrap().public_key_pem()
+        }})
+    }
+
+    #[test]
+    fn named_peer_key_is_embedded_before_validation() {
+        let mut input = client("h3");
+        let peer = input["protocol"]["peer_public_key"].take();
+        input["protocol"]["peer_public_key"] = json!("trusted-peer");
+        let pem = serde_json::from_value(json!({"pem":"trusted-peer","data":peer})).unwrap();
+        let groups = collect_groups(vec![Config::NamedPem(pem)], None).unwrap();
+        let resolved = compiler::compile_client(
+            serde_json::from_value(input).unwrap(),
+            &groups.client_groups,
+            &groups.named_pems,
+            groups.global_limits,
+        )
+        .unwrap();
+        let ResolvedClientProxyConfig::Masque(config) = resolved.protocol else {
+            panic!()
+        };
+        assert_eq!(config.peer_public_key.as_deref(), peer.as_str());
+    }
+
+    #[test]
+    fn packet_stack_limits_are_normalized_and_checked() {
+        let compile = |input| {
+            compiler::compile_client(
+                serde_json::from_value(input).unwrap(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+        };
+        for network in ["h2", "h3"] {
+            let mut input = client(network);
+            input["protocol"]["resource_limits"] = json!({"max_udp_sessions":2});
+            let ResolvedClientProxyConfig::Masque(config) =
+                compile(input.clone()).unwrap().protocol
+            else {
+                panic!()
+            };
+            let limits = config.resource_limits.as_ref().unwrap();
+            assert_eq!(limits.max_udp_sessions, Some(2));
+            assert_eq!(limits.max_tcp_connections, Some(256));
+            input["protocol"]["resource_limits"]["max_udp_sessions"] = json!(0);
+            assert!(
+                compile(input)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("resource limits")
+            );
+        }
+        let mut input = client("h3-l4proxy");
+        input["protocol"]
+            .as_object_mut()
+            .unwrap()
+            .remove("addresses");
+        input["protocol"]["resource_limits"] = json!({});
+        assert!(
+            compile(input)
+                .unwrap_err()
+                .to_string()
+                .contains("resource_limits")
+        );
+    }
+
+    #[test]
+    fn rule_downloads_reject_masque_even_over_tcp() {
+        for network in ["h3", "h2"] {
+            let source: crate::rule_set::RuleSource = serde_json::from_value(json!({
+                "url":"https://rules.test/list",
+                "download":{"bootstrap_url":"system","client_chain":[client(network)]}
+            }))
+            .unwrap();
+            let err = validate_rule_bootstrap(&[], vec![source.clone()])
+                .err()
+                .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+            let err = resolve_rule_downloads(
+                vec![source],
+                &Default::default(),
+                &Default::default(),
+                &Default::default(),
+                Default::default(),
+            )
+            .err()
+            .unwrap();
+            assert!(err.to_string().contains("MASQUE"), "{err}");
+        }
+    }
+
+    #[test]
+    fn tunnel_dns_requires_literal_ips_and_cannot_bootstrap_other_groups() {
+        let mut input = json!([{"dns_group":"tunnel","dns_servers":[{"url":"tcp://dns.test","client_chain":[client("h2")]}]}]);
+        let compile = |input: Value| create_server_configs(serde_json::from_value(input).unwrap());
+        let err = compile(input.clone()).err().unwrap();
+        assert!(err.to_string().contains("literal upstream IP"), "{err}");
+        input[0]["dns_servers"][0]["url"] = json!("tcp://192.0.2.53");
+        compile(input.clone()).unwrap();
+        input.as_array_mut().unwrap().push(json!({"dns_group":"other","dns_servers":[{"url":"tcp://dns.test","bootstrap_url":"tunnel"}]}));
+        let err = compile(input).err().unwrap();
+        assert!(err.to_string().contains("bootstrap cannot depend"), "{err}");
+    }
 }

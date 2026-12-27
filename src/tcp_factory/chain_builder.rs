@@ -17,6 +17,10 @@ pub(crate) fn supports_udp_offline(
     let resolver: Arc<dyn Resolver> = Arc::new(crate::resolver::NativeResolver::new());
     let mut supported = false;
     for config in crate::config::composition::final_clients(&chain.hops) {
+        if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+            supported |= settings.network.supports_udp();
+            continue;
+        }
         supported |= config.protocol.is_direct()
             || config.protocol.is_wireguard()
             || create_proxy_connector(config.clone(), resolver.clone())?
@@ -88,6 +92,18 @@ pub(crate) fn build_client_proxy_chain_with_limits(
             )
         })?;
         InitialHopEntry::Wireguard(connector)
+    } else if let crate::config::ResolvedClientProxyConfig::Masque(settings) = &config.protocol {
+        let connector = match &settings.connector {
+            Some(connector) => connector.clone(),
+            None => crate::masque::connector(
+                config.address.clone(),
+                config.bind_interface.clone().into_option(),
+                limits,
+                resolver.clone(),
+                settings.settings.clone(),
+            )?,
+        };
+        InitialHopEntry::Masque(connector)
     } else {
         let socket = SocketConnectorImpl::from_config_with_limits(
             config,
@@ -201,15 +217,29 @@ mod tests {
     use crate::resolver::NativeResolver;
     use std::net::{IpAddr, Ipv4Addr};
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn socket_initialization_failure_is_returned() {
-        let config: ResolvedClientConfig = crate::config::test_support::from_yaml("address: '127.0.0.1:443'\ntransport: quic\nbind_interface: shoes-missing-interface\nprotocol: {type: socks}\n").unwrap();
-        let result = try_build_client_proxy_chain(
-            OneOrSome::One(ResolvedClientHop::Single(config)),
-            mock_resolver(),
-        );
-        assert!(result.is_err());
+        use crate::option_util::NoneOrOne;
+
+        let build = |interface: Option<&str>| {
+            let mut config: ResolvedClientConfig = crate::config::test_support::from_yaml(
+                "address: '127.0.0.1:443'\ntransport: quic\nprotocol: {type: socks}\n",
+            )
+            .unwrap();
+            config.bind_interface = match interface {
+                Some(interface) => NoneOrOne::One(interface.into()),
+                None => NoneOrOne::Unspecified,
+            };
+            try_build_client_proxy_chain(
+                OneOrSome::One(ResolvedClientHop::Single(config)),
+                mock_resolver(),
+            )
+        };
+        let error = build(Some("zz0")).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+        assert!(error.to_string().contains("zz0"), "{error}");
+        build(None).unwrap();
     }
 
     fn pool(clients: Vec<ResolvedClientConfig>) -> ResolvedClientHop {
@@ -285,6 +315,14 @@ mod tests {
             ("{type: socks}", false),
             ("{type: trojan, password: test}", false),
             ("{type: trojan, password: test, h2mux: {}}", true),
+            (
+                "{type: ss, cipher: aes-128-gcm, password: test, udp_enabled: false}",
+                false,
+            ),
+            (
+                "{type: ss, cipher: aes-128-gcm, password: test, udp_enabled: false, h2mux: true}",
+                true,
+            ),
             (
                 "{type: vless, user_id: b85798ef-e9dc-46a4-9a87-8da4499d36d0, udp_enabled: false}",
                 false,

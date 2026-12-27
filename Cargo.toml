@@ -28,9 +28,9 @@ blake3 = { git = "https://github.com/cfal/BLAKE3", rev = "965662a46e25fbc2adaffe
 h3 = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
 h3-quinn = { git = "https://github.com/cfal/h3", rev = "0499e8647bf4d95d2658370feadeeea900638502" }
 # Preserves transport failover, bounded receive progress and scoped DoH driver retirement.
-hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
-hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
-hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "1d80934f6b203f6e620cabe3378a6923ad059973" }
+hickory-net = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
+hickory-proto = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
+hickory-resolver = { git = "https://github.com/cfal/hickory-dns", rev = "aac633ef37aeb44643664928f8a1b64e36229c64" }
 # Preserves TCP ACK sequences during retransmission.
 smoltcp = { git = "https://github.com/cfal/smoltcp", rev = "8b79b32f2f054b0b584cb5b1712f28cd295ec4f8" }
 # Releases handle_incoming locks before I/O, keeps persistent keepalive active after expiry,
@@ -135,6 +135,7 @@ bytes = "1"
 chrono = "0.4"
 dashmap = "6"
 digest = "0.11"
+etherparse = "0.21"
 futures = "0.3"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9.1"
@@ -181,6 +182,7 @@ serde = { version = "1", features = ["derive", "std"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 serde_yaml = "0.9"
 shake = "0.1"
+smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "assembler-max-segment-count-32", "segmentation-offload"] }
 socket2 = { version = "0.6", features = ["all"] }
 sntpc = { version = "=0.11.0", default-features = false }
 subtle = "2"
@@ -213,8 +215,7 @@ tempfile = "3"
 tokio-rustls = "0.26"
 
 [target.'cfg(unix)'.dependencies]
-etherparse = "0.21"
-smoltcp = { version = "0.14", default-features = false, features = ["std", "log", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-icmp", "auto-icmp-echo-reply", "socket-udp", "socket-tcp", "socket-tcp-cubic", "phy-tuntap_interface", "assembler-max-segment-count-32", "segmentation-offload"] }
+smoltcp = { version = "0.14", default-features = false, features = ["phy-tuntap_interface"] }
 tun = { version = "0.8", features = ["async"] }
 gotatun = { version = "0.10", default-features = false, features = ["device", "aws-lc-rs"] }
 
@@ -229,6 +230,9 @@ nftables = "0.6.3"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 hickory-resolver = { version = "0.26", default-features = false, features = ["system-config"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock", "Win32_System_IO"] }
 
 # jemalloc for better memory performance (not supported on Windows, iOS, or Android)
 [target.'cfg(not(any(windows, target_os = "ios", target_os = "android")))'.dependencies]

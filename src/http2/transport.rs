@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -14,6 +15,8 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[cfg(test)]
 #[path = "transport_tests.rs"]
 pub(crate) mod tests;
+
+pub(crate) const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// h2 copies transport errors as kind and text, discarding errno and typed causes.
 #[derive(Clone, Debug, Default)]
@@ -64,6 +67,23 @@ impl TransportErrors {
     pub(crate) fn start_driver(&self) {
         // The preface write retries Interrupted; only driver errors are terminal.
         self.0.running.store(true, Ordering::Relaxed);
+    }
+
+    /// Bounds a dial that several requests wait for, and lets them all have its error.
+    pub(crate) async fn share<T>(dial: impl Future<Output = io::Result<T>>) -> Result<T, Self> {
+        tokio::time::timeout(DIAL_TIMEOUT, dial)
+            .await
+            .unwrap_or_else(|_| {
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP/2 connection setup timed out",
+                ))
+            })
+            .map_err(|error| {
+                let shared = Self::default();
+                shared.fail(error);
+                shared
+            })
     }
 
     pub(crate) fn terminal_error(&self) -> io::Error {
@@ -165,17 +185,37 @@ impl Error for RecoveredError {
     }
 }
 
+pub(crate) type LastReceived = Arc<parking_lot::Mutex<tokio::time::Instant>>;
+
+/// Returns true once a silent connection leaves a PING unanswered, or false if the connection ended.
+pub(crate) async fn pong_overdue(
+    mut ping: h2::PingPong,
+    received: LastReceived,
+    receive_idle: Duration,
+    pong_timeout: Duration,
+) -> bool {
+    loop {
+        let deadline = *received.lock() + receive_idle;
+        tokio::time::sleep_until(deadline).await;
+        if tokio::time::Instant::now() < *received.lock() + receive_idle {
+            continue;
+        }
+        match tokio::time::timeout(pong_timeout, ping.ping(h2::Ping::opaque())).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) => return false,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(crate) struct ObservedIo<T> {
     inner: T,
     errors: TransportErrors,
-    received: Option<Arc<parking_lot::Mutex<tokio::time::Instant>>>,
+    received: Option<LastReceived>,
 }
 
 impl<T> ObservedIo<T> {
-    pub(crate) fn observe_receive(
-        mut self,
-        received: Arc<parking_lot::Mutex<tokio::time::Instant>>,
-    ) -> Self {
+    pub(crate) fn observe_receive(mut self, received: LastReceived) -> Self {
         self.received = Some(received);
         self
     }

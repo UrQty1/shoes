@@ -8,7 +8,7 @@ pub(super) fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::R
             group
                 .specs
                 .iter()
-                .any(|spec| spec.client_chains.iter().any(chain_uses_wireguard))
+                .any(|spec| spec.client_chains.iter().any(chain_uses_tunnel))
         })
         .map(|group| group.name.as_str())
         .collect();
@@ -19,7 +19,7 @@ pub(super) fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::R
         .any(|download| tunnel_dns.contains(download.bootstrap_url.as_str()))
     {
         return Err(crate::rules::invalid(
-            "rule download bootstrap cannot depend on WireGuard",
+            "rule download bootstrap cannot depend on WireGuard or MASQUE",
         ));
     }
     for group in &validated.dns_groups {
@@ -30,7 +30,7 @@ pub(super) fn validate_wireguard_dns(validated: &ValidatedConfigs) -> std::io::R
                 .is_some_and(|name| tunnel_dns.contains(name))
             {
                 return Err(crate::config::types::wireguard::invalid(
-                    "DNS bootstrap cannot depend on a WireGuard-routed group",
+                    "DNS bootstrap cannot depend on a WireGuard or MASQUE group",
                 ));
             }
         }
@@ -264,6 +264,17 @@ pub(super) fn expand_dns_specs(
             ));
         }
 
+        let cache_min_ttl_secs = spec.cache_min_ttl_secs();
+        if let Some(seconds) = cache_min_ttl_secs {
+            ExpandedDnsSpec::validate_cache_min_ttl_secs(seconds)?;
+        }
+        if cache_min_ttl_secs.is_some() && matches!(parsed_url, ParsedDnsUrl::System) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cache_min_ttl_secs is not supported for system DNS resolver",
+            ));
+        }
+
         // Expand and validate client chains
         let client_chains_raw = spec.client_chains();
         let mut expanded_chains: Vec<ResolvedClientChain> = Vec::new();
@@ -308,10 +319,10 @@ pub(super) fn expand_dns_specs(
             }
         }
 
-        let uses_wireguard = expanded_chains.iter().any(chain_uses_wireguard);
-        if uses_wireguard && (parsed_url.has_hostname() || spec.bootstrap_url().is_some()) {
+        let uses_tunnel = expanded_chains.iter().any(chain_uses_tunnel);
+        if uses_tunnel && (parsed_url.has_hostname() || spec.bootstrap_url().is_some()) {
             return Err(crate::config::types::wireguard::invalid(
-                "WireGuard DNS requires a literal upstream IP and no bootstrap_url",
+                "WireGuard or MASQUE DNS requires a literal upstream IP and no bootstrap_url",
             ));
         }
 
@@ -345,12 +356,27 @@ pub(super) fn expand_dns_specs(
             connect_timeout_secs: spec.connect_timeout_secs(),
             attempts: spec.attempts(),
             native_cache_secs: spec.native_cache_secs().unwrap_or(0),
+            cache_min_ttl_secs: cache_min_ttl_secs.unwrap_or(0),
         });
     }
 
     Ok(result)
 }
 
+pub(super) fn chain_uses_tunnel(chain: &ResolvedClientChain) -> bool {
+    chain
+        .hops
+        .iter()
+        .flat_map(crate::config::composition::clients)
+        .any(|client| {
+            matches!(
+                client.protocol,
+                ResolvedClientProxyConfig::Wireguard(_) | ResolvedClientProxyConfig::Masque(_)
+            )
+        })
+}
+
+#[cfg(unix)]
 pub(in crate::config) fn chain_uses_wireguard(chain: &ResolvedClientChain) -> bool {
     chain
         .hops

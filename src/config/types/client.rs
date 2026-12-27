@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::address::NetLocation;
-use crate::h2mux::H2MuxOptions;
+use crate::h2mux::{H2MuxOptions, ReuseLimits};
 use crate::option_util::{NoneOrOne, NoneOrSome};
 
 use super::common::{
@@ -15,10 +15,325 @@ use super::server::WebsocketPingType;
 use super::shadowsocks::ShadowsocksConfig;
 use super::transport::{ClientQuicConfig, TcpConfig, Transport};
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasqueNetwork {
+    #[default]
+    H3,
+    H2,
+    #[serde(rename = "h3-l4proxy")]
+    H3L4Proxy,
+    ConnectUdp,
+    H2ConnectUdp,
+    ConnectTcp,
+    H2ConnectTcp,
+    H3Proxy,
+    H2Proxy,
+}
+
+impl MasqueNetwork {
+    pub(crate) fn transport(self) -> Transport {
+        match self {
+            Self::H3 | Self::H3L4Proxy | Self::ConnectUdp | Self::ConnectTcp | Self::H3Proxy => {
+                Transport::Udp
+            }
+            Self::H2 | Self::H2ConnectUdp | Self::H2ConnectTcp | Self::H2Proxy => Transport::Tcp,
+        }
+    }
+
+    pub(crate) fn is_ip_tunnel(self) -> bool {
+        matches!(self, Self::H3 | Self::H2)
+    }
+
+    pub(crate) fn supports_udp(self) -> bool {
+        !matches!(
+            self,
+            Self::H3L4Proxy | Self::ConnectTcp | Self::H2ConnectTcp
+        )
+    }
+
+    pub(crate) fn is_dual_proxy(self) -> bool {
+        matches!(self, Self::H3Proxy | Self::H2Proxy)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum MasqueCongestionController {
+    #[default]
+    Cubic,
+    NewReno,
+    Bbr,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum MasqueConnectProtocol {
+    // Only IP tunnels accept an explicit mode, including "auto".
+    #[default]
+    #[serde(skip)]
+    Unspecified,
+    Auto,
+    CfConnectIp,
+    ConnectIp,
+}
+
+impl MasqueConnectProtocol {
+    pub(crate) fn is_unspecified(&self) -> bool {
+        *self == Self::Unspecified
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct MasqueClientConfig<C = super::ClientChain> {
+    #[serde(default)]
+    pub network: MasqueNetwork,
+    #[serde(default = "masque_handshake_timeout")]
+    pub handshake_timeout_secs: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(
+        default,
+        alias = "connect_protocol",
+        skip_serializing_if = "MasqueConnectProtocol::is_unspecified"
+    )]
+    pub protocol_mode: MasqueConnectProtocol,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub verify: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "super::tls::TlsKeyExchangeGroups::is_default"
+    )]
+    pub key_exchange_groups: super::tls::TlsKeyExchangeGroups,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub ca_certs: NoneOrSome<String>,
+    #[serde(default, skip_serializing_if = "NoneOrSome::is_unspecified")]
+    pub server_fingerprints: NoneOrSome<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub private_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_public_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disable_capsule_context_id: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub username: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub password: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub bearer_token: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_headers",
+        deserialize_with = "crate::option_util::deserialize_credential"
+    )]
+    pub headers: Option<HashMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keepalive_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_timeout_secs: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_rotation_secs: Option<u32>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sni: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub addresses: Option<Vec<std::net::IpAddr>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns: Option<Vec<std::net::IpAddr>>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mtu: Option<usize>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub resource_limits: Option<crate::config::tun::TunResourceLimits>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub congestion_controller: Option<MasqueCongestionController>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwnd: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub peer_client_chain: Option<C>,
+}
+
+impl<C> std::fmt::Debug for MasqueClientConfig<C> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasqueClientConfig")
+            .field("network", &self.network)
+            .field("private_key", &"<redacted>")
+            .field("key", &"<redacted>")
+            .field("password", &"<redacted>")
+            .field("bearer_token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+fn masque_handshake_timeout() -> u32 {
+    15
+}
+
+// An omitted option may depend on the network. Explicit null is still invalid.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(crate) fn parse_masque_uri(raw: &str) -> std::io::Result<http::Uri> {
+    let invalid = || {
+        crate::config::composition::invalid(
+            "MASQUE uri requires an absolute HTTPS URI without credentials, unresolved templates or fragments",
+        )
+    };
+    let uri: http::Uri = raw.parse().map_err(|_| invalid())?;
+    let authority = uri.authority().ok_or_else(invalid)?.as_str();
+    let host =
+        crate::address::NetLocation::from_authority(authority, Some(443)).map_err(|_| invalid())?;
+    if uri.scheme_str() != Some("https")
+        || raw.contains(['#', '{', '}'])
+        || authority.contains('@')
+        || host.port() == 0
+        || host
+            .address()
+            .hostname()
+            .is_some_and(|h| crate::dns::canonical_hostname(h).is_none())
+    {
+        return Err(invalid());
+    }
+    Ok(uri)
+}
+
+impl<C> MasqueClientConfig<C> {
+    pub(crate) fn is_warp(&self) -> bool {
+        match self.protocol_mode {
+            MasqueConnectProtocol::CfConnectIp => true,
+            MasqueConnectProtocol::ConnectIp => false,
+            // Legacy WARP configs can use custom CONNECT origins and paths.
+            MasqueConnectProtocol::Unspecified | MasqueConnectProtocol::Auto => {
+                self.private_key.is_some()
+                    && self.peer_public_key.is_some()
+                    && !self.uri.as_deref().is_some_and(|uri| {
+                        uri.contains("/.well-known/masque/ip/")
+                            || uri.contains("{target}")
+                            || uri.contains("{ipproto}")
+                    })
+            }
+        }
+    }
+
+    pub(crate) fn include_context_id(&self) -> bool {
+        !self
+            .disable_capsule_context_id
+            .unwrap_or_else(|| self.network == MasqueNetwork::H2 && self.is_warp())
+    }
+
+    pub(crate) fn keepalive(&self) -> Option<std::time::Duration> {
+        let secs = self.keepalive_secs.unwrap_or(15);
+        (secs != 0).then(|| std::time::Duration::from_secs(secs.into()))
+    }
+
+    pub(crate) fn sni_authority(&self) -> String {
+        let host = self.sni();
+        if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.to_owned()
+        }
+    }
+
+    pub(crate) fn connect_uri(&self) -> std::io::Result<http::Uri> {
+        let raw = match (&self.uri, self.is_warp()) {
+            (Some(uri), false) => uri.replace("{target}", "*").replace("{ipproto}", "*"),
+            (Some(uri), true) => uri.clone(),
+            (None, true) => "https://cloudflareaccess.com/".into(),
+            (None, false) => format!(
+                "https://{}/.well-known/masque/ip/*/*/",
+                self.sni_authority()
+            ),
+        };
+        let uri = parse_masque_uri(&raw)?;
+        if self.is_warp()
+            && self.network == MasqueNetwork::H2
+            && (uri.path() != "/" || uri.query().is_some())
+        {
+            return Err(crate::config::composition::invalid(
+                "HTTP/2 CONNECT only accepts an HTTPS origin without a path or query",
+            ));
+        }
+        Ok(uri)
+    }
+
+    pub fn sni(&self) -> &str {
+        self.sni.as_deref().unwrap_or(match self.network {
+            MasqueNetwork::H3L4Proxy => "consumer-masque-proxy.cloudflareclient.com",
+            _ if self.is_warp() => "consumer-masque.cloudflareclient.com",
+            _ => "",
+        })
+    }
+
+    pub fn mtu(&self) -> usize {
+        self.mtu.unwrap_or(1280)
+    }
+
+    pub fn addresses(&self) -> &[std::net::IpAddr] {
+        self.addresses.as_deref().unwrap_or_default()
+    }
+}
+
 /// Configuration for h2mux (HTTP/2 multiplexing) on protocols that support it.
-#[derive(PartialEq, Debug, Clone, Deserialize, Serialize)]
+#[derive(PartialEq, Debug, Default, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct H2MuxConfig {
+    /// Maximum number of connections (default: 4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_connections: Option<u32>,
+
+    /// Minimum number of streams per connection before opening another one (default: 4)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_streams: Option<u32>,
+
+    /// Maximum number of streams per connection before opening another one (0 = unset).
+    /// Replaces the two limits above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_streams: Option<u32>,
+
     /// Enable padding for traffic obfuscation
     #[serde(default, skip_serializing_if = "is_false")]
     pub padding: bool,
@@ -31,48 +346,42 @@ impl H2MuxConfig {
             padding: self.padding,
         }
     }
+
+    /// Validates the connection limits and applies their defaults.
+    pub(crate) fn reuse_limits(&self) -> std::io::Result<ReuseLimits> {
+        let invalid = |message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message);
+        match (self.max_connections, self.min_streams, self.max_streams) {
+            (Some(0), _, _) => Err(invalid("h2mux max_connections must be at least 1")),
+            (max, min_streams, None | Some(0)) => Ok(ReuseLimits::Connections {
+                max: max.unwrap_or(4) as usize,
+                min_streams: min_streams.unwrap_or(4) as usize,
+            }),
+            (None, None, Some(max)) => Ok(ReuseLimits::Streams { max: max as usize }),
+            _ => Err(invalid(
+                "h2mux max_streams cannot be combined with max_connections or min_streams",
+            )),
+        }
+    }
 }
 
-/// Custom serializer for ClientProxyConfig::Shadowsocks - flattens config fields
-fn serialize_shadowsocks_client<S>(
-    config: &ShadowsocksConfig,
-    udp_enabled: &bool,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
+/// Accepts `true` for the default settings and `false` or null for no H2MUX, besides a settings map.
+pub(super) fn deserialize_h2mux<'de, D>(deserializer: D) -> Result<Option<H2MuxConfig>, D::Error>
 where
-    S: serde::Serializer,
+    D: serde::Deserializer<'de>,
 {
-    use serde::ser::SerializeStruct;
+    use serde::de::Error;
+    use serde_yaml::Value;
 
-    // Only serialize udp_enabled if it's not the default (true)
-    let field_count = if *udp_enabled { 2 } else { 3 };
-    let mut state = serializer.serialize_struct("Shadowsocks", field_count)?;
-    config.serialize_fields(&mut state)?;
-    if !*udp_enabled {
-        state.serialize_field("udp_enabled", udp_enabled)?;
+    match Value::deserialize(deserializer)? {
+        Value::Null | Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some(H2MuxConfig::default())),
+        settings @ Value::Mapping(_) => serde_yaml::from_value(settings)
+            .map(Some)
+            .map_err(Error::custom),
+        _ => Err(Error::custom(
+            "h2mux must be true, false or a map of settings",
+        )),
     }
-    state.end()
-}
-
-/// Custom serializer for ClientProxyConfig::Snell - flattens config fields
-fn serialize_snell_client<S>(
-    config: &ShadowsocksConfig,
-    udp_enabled: &bool,
-    serializer: S,
-) -> Result<S::Ok, S::Error>
-where
-    S: serde::Serializer,
-{
-    use serde::ser::SerializeStruct;
-
-    // Only serialize udp_enabled if it's not the default (true)
-    let field_count = if *udp_enabled { 2 } else { 3 };
-    let mut state = serializer.serialize_struct("Snell", field_count)?;
-    config.serialize_fields(&mut state)?;
-    if !*udp_enabled {
-        state.serialize_field("udp_enabled", udp_enabled)?;
-    }
-    state.end()
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -123,7 +432,9 @@ impl<'de> Deserialize<'de> for ClientConfig {
         }
         let fields = Fields::deserialize(deserializer)?;
         let transport = fields.transport.unwrap_or_else(|| {
-            if fields.protocol.is_wireguard() {
+            if let ClientProxyConfig::Masque(config) = &fields.protocol {
+                config.network.transport()
+            } else if fields.protocol.is_wireguard() {
                 Transport::Udp
             } else if fields.protocol.is_native_quic() {
                 Transport::Quic
@@ -205,6 +516,7 @@ pub enum ClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ClientProxyConfig>),
     Direct {},
+    Masque(Box<MasqueClientConfig>),
     Wireguard(Box<super::wireguard::WireguardClientConfig>),
     #[serde(alias = "hy2")]
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
@@ -235,19 +547,21 @@ pub enum ClientProxyConfig {
     },
     #[serde(
         alias = "ss",
-        deserialize_with = "super::shadowsocks::deserialize_shadowsocks_client",
-        serialize_with = "serialize_shadowsocks_client"
+        deserialize_with = "super::shadowsocks::deserialize_shadowsocks_client"
     )]
     Shadowsocks {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
+        #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        h2mux: Option<H2MuxConfig>,
     },
-    #[serde(
-        deserialize_with = "super::shadowsocks::deserialize_shared",
-        serialize_with = "serialize_snell_client"
-    )]
+    #[serde(deserialize_with = "super::shadowsocks::deserialize_shared")]
     Snell {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
+        #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
     },
     Vless {
@@ -270,7 +584,11 @@ pub enum ClientProxyConfig {
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     Trojan {
@@ -279,7 +597,11 @@ pub enum ClientProxyConfig {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shadowsocks: Option<ShadowsocksConfig>,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     Reality {
@@ -331,7 +653,11 @@ pub enum ClientProxyConfig {
         #[serde(default = "default_true", skip_serializing_if = "is_true")]
         udp_enabled: bool,
         /// H2MUX multiplexing configuration
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_h2mux",
+            skip_serializing_if = "Option::is_none"
+        )]
         h2mux: Option<H2MuxConfig>,
     },
     #[serde(alias = "ws")]
@@ -389,8 +715,28 @@ fn default_anytls_idle_secs() -> u32 {
 }
 
 impl ClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut super::ClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
     }
 
     pub fn is_wireguard(&self) -> bool {
@@ -401,11 +747,23 @@ impl ClientProxyConfig {
         matches!(self, ClientProxyConfig::Direct {})
     }
 
+    /// Returns the H2MUX settings when the client enables it.
+    pub(crate) fn h2mux(&self) -> Option<&H2MuxConfig> {
+        match self {
+            Self::Shadowsocks { h2mux, .. }
+            | Self::Vless { h2mux, .. }
+            | Self::Trojan { h2mux, .. }
+            | Self::Vmess { h2mux, .. } => h2mux.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Returns the protocol name for display/error messages
     pub fn protocol_name(&self) -> &str {
         match self {
             ClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ClientProxyConfig::Direct {} => "Direct",
+            ClientProxyConfig::Masque(_) => "MASQUE",
             ClientProxyConfig::Wireguard(_) => "WireGuard",
             ClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ClientProxyConfig::Tuic(_) => "TUIC",
@@ -531,6 +889,7 @@ pub enum ResolvedClientProxyConfig {
     #[serde(rename = "sudoku_mask")]
     SudokuMask(crate::sudoku_mask::SudokuMaskConfig<ResolvedClientProxyConfig>),
     Direct,
+    Masque(Box<crate::config::resolved::ResolvedMasqueClientConfig>),
     Wireguard(Box<crate::config::resolved::ResolvedWireguardClientConfig>),
     Hysteria2(super::quic_client::Hysteria2ClientConfig),
     Tuic(super::quic_client::ResolvedTuicClientConfig),
@@ -549,14 +908,18 @@ pub enum ResolvedClientProxyConfig {
         #[serde(skip_serializing_if = "Option::is_none")]
         password: Option<String>,
     },
-    #[serde(serialize_with = "serialize_shadowsocks_client")]
     Shadowsocks {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
+        #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        h2mux: Option<H2MuxConfig>,
     },
-    #[serde(serialize_with = "serialize_snell_client")]
     Snell {
+        #[serde(flatten)]
         config: ShadowsocksConfig,
+        #[serde(skip_serializing_if = "is_true")]
         udp_enabled: bool,
     },
     Vless {
@@ -644,8 +1007,28 @@ impl std::fmt::Debug for ResolvedClientProxyConfig {
 }
 
 impl ResolvedClientProxyConfig {
+    pub(crate) fn peer_chain(&self) -> Option<&crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_ref(),
+            Self::Wireguard(config) => config.peer_client_chain.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn peer_chain_mut(&mut self) -> Option<&mut crate::config::ResolvedClientChain> {
+        match self {
+            Self::Masque(config) => config.peer_client_chain.as_mut(),
+            Self::Wireguard(config) => config.peer_client_chain.as_mut(),
+            _ => None,
+        }
+    }
+
     pub fn is_native_quic(&self) -> bool {
         matches!(self, Self::Hysteria2(_) | Self::Tuic(_))
+    }
+
+    pub fn is_masque(&self) -> bool {
+        matches!(self, Self::Masque(_))
     }
 
     pub fn is_wireguard(&self) -> bool {
@@ -661,6 +1044,7 @@ impl ResolvedClientProxyConfig {
         match self {
             ResolvedClientProxyConfig::SudokuMask(_) => "Sudoku mask",
             ResolvedClientProxyConfig::Direct => "Direct",
+            ResolvedClientProxyConfig::Masque(_) => "MASQUE",
             ResolvedClientProxyConfig::Wireguard(_) => "WireGuard",
             ResolvedClientProxyConfig::Hysteria2(_) => "Hysteria2",
             ResolvedClientProxyConfig::Tuic(_) => "TUIC",
@@ -844,45 +1228,80 @@ protocol:
             "vless" => "user_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
             "vmess" => "cipher: aes-128-gcm\nuser_id: b0e80a62-8a51-47f0-91f1-f0f7faf8d9d4",
             "trojan" => "password: secret",
+            "shadowsocks" => "cipher: aes-128-gcm\npassword: secret",
             _ => unreachable!(),
         };
         format!("type: {protocol}\n{credentials}\nh2mux: {h2mux}")
     }
 
-    fn h2mux(config: &ClientProxyConfig) -> &Option<H2MuxConfig> {
-        match config {
-            ClientProxyConfig::Vless { h2mux, .. }
-            | ClientProxyConfig::Vmess { h2mux, .. }
-            | ClientProxyConfig::Trojan { h2mux, .. } => h2mux,
-            _ => panic!("expected an H2MUX-capable client"),
-        }
-    }
-
     #[test]
-    fn h2mux_requires_a_mapping_to_be_enabled() {
-        for protocol in ["vless", "vmess", "trojan"] {
-            for (value, enabled) in [("{}", true), ("", false), ("null", false)] {
-                let config: ClientProxyConfig =
-                    serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
-                assert_eq!(h2mux(&config).is_some(), enabled, "{protocol}: {value}");
-                if enabled {
-                    assert!(!h2mux(&config).as_ref().unwrap().padding);
-                }
+    fn h2mux_accepts_a_flag_or_a_map() {
+        for protocol in ["vless", "vmess", "trojan", "shadowsocks"] {
+            let parse = |value| {
+                serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(protocol, value))
+            };
+            for value in ["true", "{}"] {
+                let config = parse(value).unwrap();
+                assert_eq!(config.h2mux(), Some(&H2MuxConfig::default()), "{value}");
+            }
+            for value in ["false", "", "null"] {
+                assert_eq!(parse(value).unwrap().h2mux(), None, "{value}");
+            }
+            for (value, message) in [
+                ("{max_stream: 8}", "unknown field `max_stream`"),
+                ("4", "h2mux must be true, false or a map of settings"),
+            ] {
+                let error = parse(value).unwrap_err().to_string();
+                assert!(error.contains(message), "{value}: {error}");
             }
         }
     }
 
     #[test]
-    fn h2mux_rejects_removed_connection_options() {
-        for protocol in ["vless", "vmess", "trojan"] {
-            for option in ["max_connections", "min_streams", "max_streams"] {
-                let error = serde_yaml::from_str::<ClientProxyConfig>(&protocol_with_h2mux(
-                    protocol,
-                    &format!("{{{option}: 1}}"),
-                ))
-                .unwrap_err()
-                .to_string();
-                assert!(error.contains(option), "{protocol}: {error}");
+    fn h2mux_connection_limits() {
+        let connections = |max, min_streams| Ok(ReuseLimits::Connections { max, min_streams });
+        let conflict = "h2mux max_streams cannot be combined with max_connections or min_streams";
+        for (value, expected) in [
+            ("{}", connections(4, 4)),
+            ("{max_connections: 1}", connections(1, 4)),
+            ("{min_streams: 8}", connections(4, 8)),
+            (
+                "{max_connections: 2, min_streams: 0, max_streams: 0}",
+                connections(2, 0),
+            ),
+            ("{max_streams: 8}", Ok(ReuseLimits::Streams { max: 8 })),
+            ("{max_connections: 4, max_streams: 8}", Err(conflict)),
+            ("{min_streams: 4, max_streams: 8}", Err(conflict)),
+            (
+                "{max_connections: 0}",
+                Err("h2mux max_connections must be at least 1"),
+            ),
+        ] {
+            for protocol in ["vless", "vmess", "trojan", "shadowsocks"] {
+                let protocol: serde_yaml::Value =
+                    serde_yaml::from_str(&protocol_with_h2mux(protocol, value)).unwrap();
+                let config: ClientProxyConfig = serde_yaml::from_value(protocol.clone()).unwrap();
+                let saved = serde_yaml::to_value(&config).unwrap();
+                assert_eq!(saved["h2mux"], protocol["h2mux"], "{value}");
+                let limits = config.h2mux().unwrap().reuse_limits();
+                assert_eq!(
+                    limits.map_err(|error| error.to_string()),
+                    expected.map_err(str::to_owned),
+                    "{value}"
+                );
+
+                let configs = serde_json::from_value(serde_json::json!([{
+                    "client_group": "exit",
+                    "client_chains": [{"address": "127.0.0.1:443", "protocol": protocol}],
+                }]))
+                .unwrap();
+                assert_eq!(
+                    crate::config::create_server_configs(configs)
+                        .err()
+                        .map(|error| error.to_string()),
+                    expected.err().map(str::to_owned),
+                    "{value}"
+                );
             }
         }
     }
